@@ -1,20 +1,38 @@
-use perf_event::events::{Cache, CacheId, CacheOp, CacheResult, Dynamic, Hardware, Software};
-use perf_event::{Builder, Counter, Group};
-use perf_event_data::ReadFormat;
-use std::collections::HashMap;
+use crate::topology::{pmu_cpus, socket_of, Scope};
+use perf_event::events::{Cache, CacheId, CacheOp, CacheResult, Dynamic, Hardware};
+use perf_event::{Builder, Counter, ReadFormat};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::time::Instant;
 
-pub trait Bundle {
-    fn new(cpus: &[usize]) -> Result<Self, Box<dyn Error>>
-    where
-        Self: Sized;
-    fn enable(&mut self) -> Result<(), Box<dyn Error>>;
-    fn disable(&mut self) -> Result<(), Box<dyn Error>>;
-    fn reset(&mut self) -> Result<(), Box<dyn Error>>;
-    fn read(&mut self) -> Result<HashMap<String, String>, Box<dyn Error>>;
+type BoxErr = Box<dyn Error>;
+
+enum Outcome {
+    Ready(Counter, f64),
+    /// Uncore domain/event does not exist on this system. Skipped silently.
+    Absent,
+    /// Event is not supported by this CPU's PMU (e.g. hybrid core types).
+    /// Reported once per metric with the affected CPU list.
+    Unsupported,
 }
 
+type Opened = Result<Outcome, BoxErr>;
+
+pub struct Sample {
+    pub metric: &'static str,
+    pub socket: Option<usize>,
+    pub cpu: Option<usize>,
+    pub value: String,
+}
+
+pub trait Bundle {
+    fn enable(&mut self) -> Result<(), BoxErr>;
+    fn disable(&mut self) -> Result<(), BoxErr>;
+    fn reset(&mut self) -> Result<(), BoxErr>;
+    fn read(&mut self) -> Result<Vec<Sample>, BoxErr>;
+}
+
+#[derive(Default)]
 pub struct BundleConfig {
     pub rapl: bool,
     pub misses: bool,
@@ -23,13 +41,27 @@ pub struct BundleConfig {
 }
 
 impl BundleConfig {
-    pub fn create_bundles(&self, cpus: &[usize]) -> Result<Vec<Box<dyn Bundle>>, Box<dyn Error>> {
-        let mut bundles: Vec<Box<dyn Bundle>> = vec![];
+    pub fn from_env() -> Self {
+        let raw = std::env::var("LG_METRICS").unwrap_or_default();
+        let mut cfg = Self::default();
+        for tok in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            match tok {
+                "rapl" => cfg.rapl = true,
+                "misses" => cfg.misses = true,
+                "cstates" => cfg.cstates = true,
+                "cycles" => cfg.cycles = true,
+                other => eprintln!("libgreen: unknown metric '{other}' in LG_METRICS"),
+            }
+        }
+        cfg
+    }
 
-        bundles.push(Box::new(TimeBundle::new(&[])?));
-
+    /// The time bundle is always first. Callers must enable bundles in reverse
+    /// order so that time starts last and stops first.
+    pub fn create_bundles(&self, cpus: &[usize]) -> Result<Vec<Box<dyn Bundle>>, BoxErr> {
+        let mut bundles: Vec<Box<dyn Bundle>> = vec![Box::new(TimeBundle::default())];
         if self.rapl {
-            bundles.push(Box::new(RaplBundle::new(&[])?));
+            bundles.push(Box::new(RaplBundle::new(cpus)?));
         }
         if self.cycles {
             bundles.push(Box::new(CyclesBundle::new(cpus)?));
@@ -40,205 +72,333 @@ impl BundleConfig {
         if self.cstates {
             bundles.push(Box::new(CStateBundle::new(cpus)?));
         }
-
         Ok(bundles)
     }
 }
 
-pub struct TimeBundle {
-    start_time: Option<Instant>,
-}
-
-impl TimeBundle {
-    pub const COLUMNS: &'static [&'static str] = &["time"];
-}
-
-impl Bundle for TimeBundle {
-    fn new(_cpus: &[usize]) -> Result<Self, Box<dyn Error>> {
-        Ok(Self { start_time: None })
-    }
-
-    fn enable(&mut self) -> Result<(), Box<dyn Error>> {
-        self.start_time = Some(Instant::now());
-        Ok(())
-    }
-
-    fn disable(&mut self) -> Result<(), Box<dyn Error>> {
-        Ok(())
-    }
-
-    fn reset(&mut self) -> Result<(), Box<dyn Error>> {
-        self.start_time = None;
-        Ok(())
-    }
-
-    fn read(&mut self) -> Result<HashMap<String, String>, Box<dyn Error>> {
-        let mut measurements = HashMap::new();
-        if let Some(start) = self.start_time {
-            measurements.insert("time".to_string(), start.elapsed().as_micros().to_string());
-        }
-        Ok(measurements)
-    }
-}
-
-struct RaplCounter {
+struct Probe {
     counter: Counter,
+    metric: &'static str,
+    cpu: usize,
+    socket: Option<usize>,
+    report_cpu: bool,
+    timed: bool,
     scale: f64,
 }
 
-pub struct RaplBundle {
-    group: Group,
-    counters: HashMap<&'static str, RaplCounter>,
+struct ProbeSet {
+    bundle: &'static str,
+    probes: Vec<Probe>,
+    attempted: usize,
+    unsupported: BTreeMap<&'static str, Vec<usize>>,
 }
 
+fn fmt_cpus(cpus: &[usize]) -> String {
+    let mut v = cpus.to_vec();
+    v.sort_unstable();
+    v.dedup();
+    let mut parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        let start = v[i];
+        let mut end = start;
+        while i + 1 < v.len() && v[i + 1] == end + 1 {
+            i += 1;
+            end = v[i];
+        }
+        parts.push(if start == end {
+            start.to_string()
+        } else {
+            format!("{start}-{end}")
+        });
+        i += 1;
+    }
+    parts.join(",")
+}
+
+impl ProbeSet {
+    fn new(bundle: &'static str) -> Self {
+        Self {
+            bundle,
+            probes: Vec::new(),
+            attempted: 0,
+            unsupported: BTreeMap::new(),
+        }
+    }
+
+    /// `timed` must be true only for counters built with
+    /// `TOTAL_TIME_ENABLED | TOTAL_TIME_RUNNING` in their read format.
+    fn add(
+        &mut self,
+        metric: &'static str,
+        cpu: usize,
+        report_cpu: bool,
+        timed: bool,
+        open: impl FnOnce() -> Opened,
+    ) {
+        match open() {
+            Ok(Outcome::Ready(counter, scale)) => {
+                self.attempted += 1;
+                let socket = socket_of(cpu);
+                if socket.is_none() {
+                    eprintln!(
+                        "libgreen: {}: cannot determine socket of cpu {cpu}",
+                        self.bundle
+                    );
+                }
+                self.probes.push(Probe {
+                    counter,
+                    metric,
+                    cpu,
+                    socket,
+                    report_cpu,
+                    timed,
+                    scale,
+                });
+            }
+            Ok(Outcome::Absent) => {}
+            Ok(Outcome::Unsupported) => {
+                self.unsupported.entry(metric).or_default().push(cpu);
+            }
+            Err(e) => {
+                self.attempted += 1;
+                eprintln!(
+                    "libgreen: {}: cannot open {metric} on cpu {cpu}: {e}",
+                    self.bundle
+                );
+            }
+        }
+    }
+
+    fn finish(self) -> Result<Self, BoxErr> {
+        for (metric, cpus) in &self.unsupported {
+            eprintln!(
+                "libgreen: {}: {metric} is not supported on cpus {}; they are omitted from {metric}",
+                self.bundle,
+                fmt_cpus(cpus)
+            );
+        }
+        if self.probes.is_empty() {
+            return Err(format!("{}: no counters could be opened", self.bundle).into());
+        }
+        if self.probes.len() < self.attempted {
+            eprintln!(
+                "libgreen: {}: opened {}/{} counters",
+                self.bundle,
+                self.probes.len(),
+                self.attempted
+            );
+        }
+        Ok(self)
+    }
+
+    fn enable(&mut self) -> Result<(), BoxErr> {
+        for p in &mut self.probes {
+            p.counter.enable()?;
+        }
+        Ok(())
+    }
+
+    fn disable(&mut self) -> Result<(), BoxErr> {
+        for p in &mut self.probes {
+            p.counter.disable()?;
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), BoxErr> {
+        for p in &mut self.probes {
+            p.counter.reset()?;
+        }
+        Ok(())
+    }
+
+    fn read(&mut self) -> Result<Vec<Sample>, BoxErr> {
+        let mut out = Vec::with_capacity(self.probes.len());
+        for p in &mut self.probes {
+            let raw = if p.timed {
+                let r = p.counter.read_count_and_time()?;
+                if r.time_running < r.time_enabled {
+                    let pct = if r.time_enabled > 0 {
+                        r.time_running as f64 * 100.0 / r.time_enabled as f64
+                    } else {
+                        0.0
+                    };
+                    eprintln!(
+                        "libgreen: {}: {} on cpu {} was multiplexed (scheduled {:.1}% of enabled time); \
+                         count is underestimated",
+                        self.bundle, p.metric, p.cpu, pct
+                    );
+                }
+                r.count
+            } else {
+                p.counter.read()?
+            };
+            let value = if p.scale == 1.0 {
+                raw.to_string()
+            } else {
+                format!("{:.3}", raw as f64 * p.scale)
+            };
+            out.push(Sample {
+                metric: p.metric,
+                socket: p.socket,
+                cpu: p.report_cpu.then_some(p.cpu),
+                value,
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn timed_format() -> ReadFormat {
+    ReadFormat::TOTAL_TIME_ENABLED | ReadFormat::TOTAL_TIME_RUNNING
+}
+
+fn plain(r: std::io::Result<Counter>) -> Opened {
+    match r {
+        Ok(c) => Ok(Outcome::Ready(c, 1.0)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Outcome::Unsupported),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn is_not_found(e: &BoxErr) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .map_or(false, |io| io.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn build_dynamic(pmu: &str, event: &str, cpu: usize, require_scale: bool) -> Opened {
+    let mut b = Dynamic::builder(pmu)?;
+    if let Err(e) = b.event(event) {
+        let e: BoxErr = e.into();
+        return if is_not_found(&e) {
+            Ok(Outcome::Absent)
+        } else {
+            Err(e)
+        };
+    }
+    let scale = match b.scale()? {
+        Some(s) => s,
+        None if require_scale => return Err(format!("{event} has no scale").into()),
+        None => 1.0,
+    };
+    let built = b.build()?;
+    let counter = Builder::new(built)
+        .one_cpu(cpu)
+        .any_pid()
+        .exclude_kernel(false)
+        .exclude_hv(false)
+        .build()?;
+    Ok(Outcome::Ready(counter, scale))
+}
+
+macro_rules! delegate_probes {
+    () => {
+        fn enable(&mut self) -> Result<(), BoxErr> {
+            self.0.enable()
+        }
+        fn disable(&mut self) -> Result<(), BoxErr> {
+            self.0.disable()
+        }
+        fn reset(&mut self) -> Result<(), BoxErr> {
+            self.0.reset()
+        }
+        fn read(&mut self) -> Result<Vec<Sample>, BoxErr> {
+            self.0.read()
+        }
+    };
+}
+
+#[derive(Default)]
+pub struct TimeBundle {
+    start: Option<Instant>,
+    end: Option<Instant>,
+}
+
+impl Bundle for TimeBundle {
+    fn enable(&mut self) -> Result<(), BoxErr> {
+        self.end = None;
+        self.start = Some(Instant::now());
+        Ok(())
+    }
+
+    fn disable(&mut self) -> Result<(), BoxErr> {
+        self.end = Some(Instant::now());
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), BoxErr> {
+        self.start = None;
+        self.end = None;
+        Ok(())
+    }
+
+    fn read(&mut self) -> Result<Vec<Sample>, BoxErr> {
+        match (self.start, self.end) {
+            (Some(s), Some(e)) => Ok(vec![Sample {
+                metric: "time",
+                socket: None,
+                cpu: None,
+                value: e.duration_since(s).as_micros().to_string(),
+            }]),
+            _ => Err("time bundle read before it was enabled and disabled".into()),
+        }
+    }
+}
+
+const RAPL_EVENTS: &[(&str, &str)] = &[
+    ("energy-pkg", "pkg"),
+    ("energy-cores", "cores"),
+    ("energy-gpu", "gpu"),
+    ("energy-ram", "ram"),
+    ("energy-psys", "psys"),
+];
+
+pub struct RaplBundle(ProbeSet);
+
 impl RaplBundle {
-    pub const COLUMNS: &'static [&'static str] = &["pkg", "cores", "gpu", "ram", "psys"];
+    pub fn new(cpus: &[usize]) -> Result<Self, BoxErr> {
+        let pkg_cpus = pmu_cpus("power", Scope::Package, cpus);
+        let mut set = ProbeSet::new("rapl");
+        for &cpu in &pkg_cpus {
+            for &(event, column) in RAPL_EVENTS {
+                set.add(column, cpu, false, false, || {
+                    build_dynamic("power", event, cpu, true)
+                });
+            }
+        }
+        Ok(Self(set.finish()?))
+    }
 }
 
 impl Bundle for RaplBundle {
-    fn new(_cpus: &[usize]) -> Result<Self, Box<dyn Error>> {
-        const RAPL_EVENTS: &[&str] = &[
-            "energy-pkg",
-            "energy-cores",
-            "energy-gpu",
-            "energy-psys",
-            "energy-ram",
-        ];
-
-        let mut group = Builder::new(Software::DUMMY)
-            .read_format(ReadFormat::GROUP | ReadFormat::TOTAL_TIME_RUNNING)
-            .one_cpu(0)
-            .any_pid()
-            .exclude_hv(false)
-            .exclude_kernel(false)
-            .build_group()?;
-
-        let mut counters = HashMap::new();
-
-        for &event_name in RAPL_EVENTS {
-            if let Ok(mut builder) = Dynamic::builder("power") {
-                if builder.event(event_name).is_ok() {
-                    if let Ok(Some(scale)) = builder.scale() {
-                        if let Ok(built_event) = builder.build() {
-                            if let Ok(counter) = Builder::new(built_event)
-                                .one_cpu(0)
-                                .any_pid()
-                                .exclude_hv(false)
-                                .exclude_kernel(false)
-                                .build_with_group(&mut group)
-                            {
-                                counters.insert(event_name, RaplCounter { counter, scale });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(Self { group, counters })
-    }
-
-    fn enable(&mut self) -> Result<(), Box<dyn Error>> {
-        self.group.enable()?;
-        Ok(())
-    }
-
-    fn disable(&mut self) -> Result<(), Box<dyn Error>> {
-        self.group.disable()?;
-        Ok(())
-    }
-
-    fn reset(&mut self) -> Result<(), Box<dyn Error>> {
-        self.group.reset()?;
-        Ok(())
-    }
-
-    fn read(&mut self) -> Result<HashMap<String, String>, Box<dyn Error>> {
-        let mut measurements = HashMap::new();
-        for (name, rapl_counter) in &mut self.counters {
-            let raw = rapl_counter.counter.read()?;
-            let scaled = raw as f64 * rapl_counter.scale;
-            let key = match *name {
-                "energy-pkg" => "pkg",
-                "energy-cores" => "cores",
-                "energy-gpu" => "gpu",
-                "energy-ram" => "ram",
-                "energy-psys" => "psys",
-                other => other,
-            };
-            measurements.insert(key.to_string(), format!("{:.3}", scaled));
-        }
-        Ok(measurements)
-    }
+    delegate_probes!();
 }
 
-pub struct CyclesBundle {
-    counters: Vec<Counter>,
-}
+pub struct CyclesBundle(ProbeSet);
 
 impl CyclesBundle {
-    pub const COLUMNS: &'static [&'static str] = &["cycles"];
+    pub fn new(cpus: &[usize]) -> Result<Self, BoxErr> {
+        let mut set = ProbeSet::new("cycles");
+        for &cpu in cpus {
+            set.add("cycles", cpu, true, true, || {
+                plain(
+                    Builder::new(Hardware::CPU_CYCLES)
+                        .read_format(timed_format())
+                        .one_cpu(cpu)
+                        .any_pid()
+                        .exclude_kernel(false)
+                        .exclude_hv(false)
+                        .build(),
+                )
+            });
+        }
+        Ok(Self(set.finish()?))
+    }
 }
 
 impl Bundle for CyclesBundle {
-    fn new(cpus: &[usize]) -> Result<Self, Box<dyn Error>> {
-        let counters = cpus
-            .iter()
-            .filter_map(|&cpu| {
-                Builder::new(Hardware::CPU_CYCLES)
-                    .one_cpu(cpu)
-                    .any_pid()
-                    .exclude_kernel(false)
-                    .exclude_hv(false)
-                    .build()
-                    .ok()
-            })
-            .collect();
-        Ok(Self { counters })
-    }
-
-    fn enable(&mut self) -> Result<(), Box<dyn Error>> {
-        for counter in &mut self.counters {
-            counter.enable()?;
-        }
-        Ok(())
-    }
-
-    fn disable(&mut self) -> Result<(), Box<dyn Error>> {
-        for counter in &mut self.counters {
-            counter.disable()?;
-        }
-        Ok(())
-    }
-
-    fn reset(&mut self) -> Result<(), Box<dyn Error>> {
-        for counter in &mut self.counters {
-            counter.reset()?;
-        }
-        Ok(())
-    }
-
-    fn read(&mut self) -> Result<HashMap<String, String>, Box<dyn Error>> {
-        let total: u64 = self
-            .counters
-            .iter_mut()
-            .map(|c| c.read())
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .sum();
-        let mut measurements = HashMap::new();
-        measurements.insert("cycles".to_string(), total.to_string());
-        Ok(measurements)
-    }
-}
-
-pub struct MissesBundle {
-    counters: HashMap<&'static str, Vec<Counter>>,
-}
-
-impl MissesBundle {
-    pub const COLUMNS: &'static [&'static str] =
-        &["l1d_misses", "l1i_misses", "llc_misses", "branch_misses"];
+    delegate_probes!();
 }
 
 const L1D_MISS: Cache = Cache {
@@ -257,6 +417,7 @@ const LLC_MISS: Cache = Cache {
     result: CacheResult::MISS,
 };
 
+#[derive(Clone, Copy)]
 enum MissEvent {
     L1d,
     L1i,
@@ -265,6 +426,13 @@ enum MissEvent {
 }
 
 impl MissEvent {
+    const ALL: [MissEvent; 4] = [
+        MissEvent::L1d,
+        MissEvent::L1i,
+        MissEvent::Llc,
+        MissEvent::Branch,
+    ];
+
     fn name(&self) -> &'static str {
         match self {
             MissEvent::L1d => "l1d_misses",
@@ -274,233 +442,83 @@ impl MissEvent {
         }
     }
 
-    fn build_counter(&self, cpu: usize) -> Result<Counter, std::io::Error> {
+    fn build_counter(&self, cpu: usize) -> std::io::Result<Counter> {
         match self {
             MissEvent::L1d => Builder::new(L1D_MISS),
             MissEvent::L1i => Builder::new(L1I_MISS),
             MissEvent::Llc => Builder::new(LLC_MISS),
             MissEvent::Branch => Builder::new(Hardware::BRANCH_MISSES),
         }
+        .read_format(timed_format())
         .one_cpu(cpu)
         .any_pid()
         .exclude_kernel(false)
         .exclude_hv(false)
         .build()
+    }
+}
+
+pub struct MissesBundle(ProbeSet);
+
+impl MissesBundle {
+    pub fn new(cpus: &[usize]) -> Result<Self, BoxErr> {
+        let mut set = ProbeSet::new("misses");
+        for event in MissEvent::ALL {
+            for &cpu in cpus {
+                set.add(event.name(), cpu, true, true, || {
+                    plain(event.build_counter(cpu))
+                });
+            }
+        }
+        Ok(Self(set.finish()?))
     }
 }
 
 impl Bundle for MissesBundle {
-    fn new(cpus: &[usize]) -> Result<Self, Box<dyn Error>> {
-        let events = [
-            MissEvent::L1d,
-            MissEvent::L1i,
-            MissEvent::Llc,
-            MissEvent::Branch,
-        ];
-        let mut counters = HashMap::new();
-
-        for event in &events {
-            let cpu_counters: Vec<Counter> = cpus
-                .iter()
-                .filter_map(|&cpu| event.build_counter(cpu).ok())
-                .collect();
-            if !cpu_counters.is_empty() {
-                counters.insert(event.name(), cpu_counters);
-            }
-        }
-
-        Ok(Self { counters })
-    }
-
-    fn enable(&mut self) -> Result<(), Box<dyn Error>> {
-        for cpu_counters in self.counters.values_mut() {
-            for counter in cpu_counters {
-                counter.enable()?;
-            }
-        }
-        Ok(())
-    }
-
-    fn disable(&mut self) -> Result<(), Box<dyn Error>> {
-        for cpu_counters in self.counters.values_mut() {
-            for counter in cpu_counters {
-                counter.disable()?;
-            }
-        }
-        Ok(())
-    }
-
-    fn reset(&mut self) -> Result<(), Box<dyn Error>> {
-        for cpu_counters in self.counters.values_mut() {
-            for counter in cpu_counters {
-                counter.reset()?;
-            }
-        }
-        Ok(())
-    }
-
-    fn read(&mut self) -> Result<HashMap<String, String>, Box<dyn Error>> {
-        let mut measurements = HashMap::new();
-        for (name, cpu_counters) in &mut self.counters {
-            let total: u64 = cpu_counters
-                .iter_mut()
-                .map(|c| c.read())
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .sum();
-            measurements.insert(name.to_string(), total.to_string());
-        }
-        Ok(measurements)
-    }
+    delegate_probes!();
 }
 
-struct CStateCounter {
-    counter: Counter,
-    event_name: &'static str,
-}
+const CORE_EVENTS: &[(&str, &str)] = &[
+    ("c1-residency", "c1_core_residency"),
+    ("c3-residency", "c3_core_residency"),
+    ("c6-residency", "c6_core_residency"),
+    ("c7-residency", "c7_core_residency"),
+];
+const PKG_EVENTS: &[(&str, &str)] = &[
+    ("c2-residency", "c2_pkg_residency"),
+    ("c3-residency", "c3_pkg_residency"),
+    ("c6-residency", "c6_pkg_residency"),
+    ("c8-residency", "c8_pkg_residency"),
+    ("c10-residency", "c10_pkg_residency"),
+];
 
-pub struct CStateBundle {
-    core_counters: Vec<CStateCounter>,
-    pkg_counters: Vec<CStateCounter>,
-}
+pub struct CStateBundle(ProbeSet);
 
 impl CStateBundle {
-    pub const COLUMNS: &'static [&'static str] = &[
-        "c1_core_residency",
-        "c3_core_residency",
-        "c6_core_residency",
-        "c7_core_residency",
-        "c2_pkg_residency",
-        "c3_pkg_residency",
-        "c6_pkg_residency",
-        "c8_pkg_residency",
-        "c10_pkg_residency",
-    ];
-}
+    pub fn new(cpus: &[usize]) -> Result<Self, BoxErr> {
+        let core_cpus = pmu_cpus("cstate_core", Scope::Core, cpus);
+        let pkg_cpus = pmu_cpus("cstate_pkg", Scope::Package, cpus);
+        let mut set = ProbeSet::new("cstates");
 
-const CORE_EVENTS: &[&str] = &[
-    "c1-residency",
-    "c3-residency",
-    "c6-residency",
-    "c7-residency",
-];
-const PKG_EVENTS: &[&str] = &[
-    "c2-residency",
-    "c3-residency",
-    "c6-residency",
-    "c8-residency",
-    "c10-residency",
-];
-
-fn build_dynamic_counter(pmu: &str, event_name: &str, cpu: usize) -> Option<Counter> {
-    let mut builder = Dynamic::builder(pmu).ok()?;
-    builder.event(event_name).ok()?;
-    let built = builder.build().ok()?;
-    Builder::new(built)
-        .one_cpu(cpu)
-        .any_pid()
-        .exclude_kernel(false)
-        .exclude_hv(false)
-        .build()
-        .ok()
-}
-
-impl Bundle for CStateBundle {
-    fn new(cpus: &[usize]) -> Result<Self, Box<dyn Error>> {
-        let mut core_counters = Vec::new();
-        let mut pkg_counters = Vec::new();
-
-        for &event_name in CORE_EVENTS {
-            for &cpu in cpus {
-                if let Some(counter) = build_dynamic_counter("cstate_core", event_name, cpu) {
-                    core_counters.push(CStateCounter {
-                        counter,
-                        event_name,
-                    });
-                }
-            }
-        }
-
-        for &event_name in PKG_EVENTS {
-            if let Some(counter) = build_dynamic_counter("cstate_pkg", event_name, 0) {
-                pkg_counters.push(CStateCounter {
-                    counter,
-                    event_name,
+        for &cpu in &core_cpus {
+            for &(event, column) in CORE_EVENTS {
+                set.add(column, cpu, true, false, || {
+                    build_dynamic("cstate_core", event, cpu, false)
                 });
             }
         }
-
-        Ok(Self {
-            core_counters,
-            pkg_counters,
-        })
+        for &cpu in &pkg_cpus {
+            for &(event, column) in PKG_EVENTS {
+                set.add(column, cpu, false, false, || {
+                    build_dynamic("cstate_pkg", event, cpu, false)
+                });
+            }
+        }
+        Ok(Self(set.finish()?))
     }
+}
 
-    fn enable(&mut self) -> Result<(), Box<dyn Error>> {
-        for c in self
-            .core_counters
-            .iter_mut()
-            .chain(self.pkg_counters.iter_mut())
-        {
-            c.counter.enable()?;
-        }
-        Ok(())
-    }
-
-    fn disable(&mut self) -> Result<(), Box<dyn Error>> {
-        for c in self
-            .core_counters
-            .iter_mut()
-            .chain(self.pkg_counters.iter_mut())
-        {
-            c.counter.disable()?;
-        }
-        Ok(())
-    }
-
-    fn reset(&mut self) -> Result<(), Box<dyn Error>> {
-        for c in self
-            .core_counters
-            .iter_mut()
-            .chain(self.pkg_counters.iter_mut())
-        {
-            c.counter.reset()?;
-        }
-        Ok(())
-    }
-
-    fn read(&mut self) -> Result<HashMap<String, String>, Box<dyn Error>> {
-        let mut aggregated: HashMap<&'static str, u64> = HashMap::new();
-
-        for c in &mut self.core_counters {
-            *aggregated.entry(c.event_name).or_insert(0) += c.counter.read()?;
-        }
-
-        let mut measurements = HashMap::new();
-        for (name, value) in &aggregated {
-            let key = match *name {
-                "c1-residency" => "c1_core_residency",
-                "c3-residency" => "c3_core_residency",
-                "c6-residency" => "c6_core_residency",
-                "c7-residency" => "c7_core_residency",
-                other => other,
-            };
-            measurements.insert(key.to_string(), value.to_string());
-        }
-
-        for c in &mut self.pkg_counters {
-            let key = match c.event_name {
-                "c2-residency" => "c2_pkg_residency",
-                "c3-residency" => "c3_pkg_residency",
-                "c6-residency" => "c6_pkg_residency",
-                "c8-residency" => "c8_pkg_residency",
-                "c10-residency" => "c10_pkg_residency",
-                other => other,
-            };
-            measurements.insert(key.to_string(), c.counter.read()?.to_string());
-        }
-
-        Ok(measurements)
-    }
+impl Bundle for CStateBundle {
+    delegate_probes!();
 }
 

@@ -9,7 +9,7 @@ extern "C" {
 
 typedef void* MeasurementContext;
 
-MeasurementContext measure_start(const char* events);
+MeasurementContext measure_start(void);
 void measure_stop(MeasurementContext context);
 
 #ifdef __cplusplus
@@ -17,4 +17,3 @@ void measure_stop(MeasurementContext context);
 #endif
 
 #endif
-

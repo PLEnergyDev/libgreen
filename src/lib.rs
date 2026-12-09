@@ -1,12 +1,12 @@
 pub mod bundles;
 pub mod measurements;
+pub mod topology;
 
 use measurements::MeasurementContext;
-use std::os::raw::c_char;
 
 #[unsafe(no_mangle)]
-pub extern "C" fn measure_start(metrics: *const c_char) -> *mut MeasurementContext {
-    measurements::measure_start(metrics)
+pub extern "C" fn measure_start() -> *mut MeasurementContext {
+    measurements::measure_start()
 }
 
 #[unsafe(no_mangle)]
@@ -17,19 +17,13 @@ pub extern "C" fn measure_stop(context: *mut MeasurementContext) {
 #[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
 pub mod jni {
     use crate::measurements::MeasurementContext;
-    use jni::objects::{JClass, JString};
+    use jni::objects::JClass;
     use jni::sys::jlong;
     use jni::JNIEnv;
 
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_Green_measureStart(
-        mut env: JNIEnv,
-        _class: JClass,
-        metrics: JString,
-    ) -> jlong {
-        let s: String = env.get_string(&metrics).unwrap().into();
-        let cstr = std::ffi::CString::new(s).unwrap();
-        crate::measurements::measure_start(cstr.as_ptr()) as jlong
+    pub extern "system" fn Java_Green_measureStart(_env: JNIEnv, _class: JClass) -> jlong {
+        crate::measurements::measure_start() as jlong
     }
 
     #[unsafe(no_mangle)]
