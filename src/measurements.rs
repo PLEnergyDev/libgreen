@@ -1,5 +1,5 @@
 use crate::bundles::{Bundle, BundleConfig, Sample};
-use crate::topology::resolve_observed_cpus;
+use crate::topology::resolve_observed;
 use std::error::Error;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -15,15 +15,15 @@ const HEADER: &[&str] = &["ended", "metric", "socket", "cpu", "value"];
 pub fn measure_start() -> *mut MeasurementContext {
     let config = BundleConfig::from_env();
 
-    let cpus = match resolve_observed_cpus() {
-        Ok(c) => c,
+    let observed = match resolve_observed() {
+        Ok(o) => o,
         Err(e) => {
             eprintln!("libgreen: {}", e);
             return std::ptr::null_mut();
         }
     };
 
-    let mut bundles = match config.create_bundles(&cpus) {
+    let mut bundles = match config.create_bundles(&observed) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("libgreen: failed to initialise bundles: {}", e);

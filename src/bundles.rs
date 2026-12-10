@@ -1,4 +1,4 @@
-use crate::topology::{pmu_cpus, socket_of, Scope};
+use crate::topology::{pmu_cpus, socket_of, Observed, Scope};
 use perf_event::events::{Cache, CacheId, CacheOp, CacheResult, Dynamic, Hardware};
 use perf_event::{Builder, Counter, ReadFormat};
 use std::collections::BTreeMap;
@@ -58,19 +58,19 @@ impl BundleConfig {
 
     /// The time bundle is always first. Callers must enable bundles in reverse
     /// order so that time starts last and stops first.
-    pub fn create_bundles(&self, cpus: &[usize]) -> Result<Vec<Box<dyn Bundle>>, BoxErr> {
+    pub fn create_bundles(&self, obs: &Observed) -> Result<Vec<Box<dyn Bundle>>, BoxErr> {
         let mut bundles: Vec<Box<dyn Bundle>> = vec![Box::new(TimeBundle::default())];
         if self.rapl {
-            bundles.push(Box::new(RaplBundle::new(cpus)?));
+            bundles.push(Box::new(RaplBundle::new(&obs.package_cpus)?));
         }
         if self.cycles {
-            bundles.push(Box::new(CyclesBundle::new(cpus)?));
+            bundles.push(Box::new(CyclesBundle::new(&obs.cpus)?));
         }
         if self.misses {
-            bundles.push(Box::new(MissesBundle::new(cpus)?));
+            bundles.push(Box::new(MissesBundle::new(&obs.cpus)?));
         }
         if self.cstates {
-            bundles.push(Box::new(CStateBundle::new(cpus)?));
+            bundles.push(Box::new(CStateBundle::new(&obs.cpus, &obs.package_cpus)?));
         }
         Ok(bundles)
     }
@@ -495,9 +495,9 @@ const PKG_EVENTS: &[(&str, &str)] = &[
 pub struct CStateBundle(ProbeSet);
 
 impl CStateBundle {
-    pub fn new(cpus: &[usize]) -> Result<Self, BoxErr> {
+    pub fn new(cpus: &[usize], package_cpus: &[usize]) -> Result<Self, BoxErr> {
         let core_cpus = pmu_cpus("cstate_core", Scope::Core, cpus);
-        let pkg_cpus = pmu_cpus("cstate_pkg", Scope::Package, cpus);
+        let pkg_cpus = pmu_cpus("cstate_pkg", Scope::Package, package_cpus);
         let mut set = ProbeSet::new("cstates");
 
         for &cpu in &core_cpus {
